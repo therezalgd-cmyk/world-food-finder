@@ -25,6 +25,7 @@ require('./config/db');
 
 // Routes - এখানে '/api' ব্যবহার করছি
 app.use('/api', require('./routes'));
+app.use("/api/places", require("./routes/places"));
 
 // Auth routes
    app.use('/api/auth', require('./routes/authGoogle'));
