@@ -6,7 +6,8 @@ const OsmCache = require("../models/OsmCache");
 // ---------------------------------------------------------------
 const OVERPASS_ENDPOINTS = [
   "https://overpass-api.de/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ];
 const NOMINATIM = "https://nominatim.openstreetmap.org";
 
@@ -16,9 +17,9 @@ const USER_AGENT = `WorldFoodFinder/1.0 (${process.env.OSM_CONTACT || "contact n
 
 const TILE_DEG = 0.05; // ~5.5 km square tiles
 const TILE_TTL_MS = 180 * 24 * 60 * 60 * 1000; // reload a tile after ~6 months
-const MAX_TILES_PER_REQUEST = 6;
-const MAX_NEW_TILES_PER_HOUR = 150; // protects the free public servers
-const WAIT_MS = 40000; // longest a user waits for fresh data
+const MAX_TILES_PER_REQUEST = 2; // nearest tiles first; more load as the user moves
+const MAX_NEW_TILES_PER_HOUR = 100; // protects the free public servers
+const WAIT_MS = 50000; // longest a user waits for fresh data
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,7 +37,7 @@ function makeQueue(gapMs) {
     return run;
   };
 }
-const overpassQueue = makeQueue(2000);
+const overpassQueue = makeQueue(6000);
 const nominatimQueue = makeQueue(1100);
 
 async function httpJson(url, options = {}, timeoutMs = 60000) {
@@ -60,21 +61,30 @@ function overpass(query) {
   return overpassQueue(async () => {
     let lastError;
     for (const endpoint of OVERPASS_ENDPOINTS) {
-      try {
-        return await httpJson(
-          endpoint,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/x-www-form-urlencoded",
-              "User-Agent": USER_AGENT,
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          return await httpJson(
+            endpoint,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": USER_AGENT,
+              },
+              body: `data=${encodeURIComponent(query)}`,
             },
-            body: `data=${encodeURIComponent(query)}`,
-          },
-          65000
-        );
-      } catch (e) {
-        lastError = e;
+            40000
+          );
+        } catch (e) {
+          lastError = e;
+          console.error(`[osm] ${endpoint} attempt ${attempt} failed: ${e.message}`);
+          // Server busy or rate limited: wait and try the same server once more.
+          if (attempt === 1 && /HTTP (429|502|503|504)/.test(e.message)) {
+            await sleep(15000);
+          } else {
+            break; // anything else: go to the next mirror
+          }
+        }
       }
     }
     throw lastError;
