@@ -184,10 +184,35 @@ async function areaInfo(lat, lon) {
         a.state ||
         "Unknown",
       country: a.country || "Unknown",
+      ok: Boolean(a.country),
     };
-  } catch {
-    return { city: "Unknown", country: "Unknown" };
+  } catch (e) {
+    console.error("[osm] reverse geocode failed:", e.message);
+    return { city: "Unknown", country: "Unknown", ok: false };
   }
+}
+
+// Places saved while the city/country lookup failed are marked "Unknown".
+// Try the lookup again later and fix them. Returns true when the area is fixed.
+async function healArea(key, bounds) {
+  const area = await areaInfo(
+    (bounds.south + bounds.north) / 2,
+    (bounds.west + bounds.east) / 2
+  );
+  if (area.ok) {
+    const box = {
+      source: "openstreetmap",
+      lat: { $gte: bounds.south, $lte: bounds.north },
+      lng: { $gte: bounds.west, $lte: bounds.east },
+    };
+    await Food.updateMany({ ...box, country: "Unknown" }, { $set: { country: area.country } });
+    await Food.updateMany({ ...box, city: "Unknown" }, { $set: { city: area.city } });
+  }
+  await OsmCache.updateOne(
+    { key },
+    { $set: { "data.areaOk": area.ok, "data.areaTriedAt": Date.now() } }
+  );
+  return area.ok;
 }
 
 // ---------------------------------------------------------------
@@ -215,6 +240,15 @@ function ensureTile(latIdx, lngIdx) {
   const promise = (async () => {
     const cached = await OsmCache.findOne({ key }).lean();
     if (cached && Date.now() - new Date(cached.fetchedAt).getTime() < TILE_TTL_MS) {
+      const info = cached.data || {};
+      if (info.areaOk !== true && Date.now() - (info.areaTriedAt || 0) > 60 * 60 * 1000) {
+        await healArea(key, {
+          south: latIdx * TILE_DEG,
+          north: (latIdx + 1) * TILE_DEG,
+          west: lngIdx * TILE_DEG,
+          east: (lngIdx + 1) * TILE_DEG,
+        }).catch((e) => console.error("[osm] heal failed:", e.message));
+      }
       return true; // already loaded
     }
     if (!takeBudget()) return false;
@@ -249,7 +283,13 @@ out center 5000;
 
     await OsmCache.updateOne(
       { key },
-      { $set: { kind: "tile", data: { count: ops.length }, fetchedAt: new Date() } },
+      {
+        $set: {
+          kind: "tile",
+          data: { count: ops.length, areaOk: area.ok, areaTriedAt: Date.now() },
+          fetchedAt: new Date(),
+        },
+      },
       { upsert: true }
     );
     console.log(`[osm] tile ${key}: ${ops.length} places (${area.city}, ${area.country})`);
