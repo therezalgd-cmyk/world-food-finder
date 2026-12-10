@@ -1,0 +1,328 @@
+const Food = require("../models/Food");
+const OsmCache = require("../models/OsmCache");
+
+// ---------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------
+const OVERPASS_ENDPOINTS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
+const NOMINATIM = "https://nominatim.openstreetmap.org";
+
+// Nominatim's policy asks for an identifying User-Agent with a contact.
+// Set OSM_CONTACT (your email or website) in the Render environment.
+const USER_AGENT = `WorldFoodFinder/1.0 (${process.env.OSM_CONTACT || "contact not set"})`;
+
+const TILE_DEG = 0.05; // ~5.5 km square tiles
+const TILE_TTL_MS = 180 * 24 * 60 * 60 * 1000; // reload a tile after ~6 months
+const MAX_TILES_PER_REQUEST = 6;
+const MAX_NEW_TILES_PER_HOUR = 150; // protects the free public servers
+const WAIT_MS = 40000; // longest a user waits for fresh data
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------
+// Politeness: one request at a time per server, with a pause between
+// ---------------------------------------------------------------
+function makeQueue(gapMs) {
+  let chain = Promise.resolve();
+  return (fn) => {
+    const run = chain.then(fn);
+    chain = run.then(
+      () => sleep(gapMs),
+      () => sleep(gapMs)
+    );
+    return run;
+  };
+}
+const overpassQueue = makeQueue(2000);
+const nominatimQueue = makeQueue(1100);
+
+async function httpJson(url, options = {}, timeoutMs = 60000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: ctrl.signal });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error("Non-JSON reply");
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function overpass(query) {
+  return overpassQueue(async () => {
+    let lastError;
+    for (const endpoint of OVERPASS_ENDPOINTS) {
+      try {
+        return await httpJson(
+          endpoint,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              "User-Agent": USER_AGENT,
+            },
+            body: `data=${encodeURIComponent(query)}`,
+          },
+          65000
+        );
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError;
+  });
+}
+
+// ---------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------
+function mapCategory(tags) {
+  if (tags.shop === "bakery") return "Bakery";
+  switch (tags.amenity) {
+    case "cafe":
+      return "Cafe";
+    case "fast_food":
+      return "Fast Food";
+    case "ice_cream":
+      return "Ice Cream";
+    default:
+      return "Restaurant";
+  }
+}
+
+function toOperation(el, area) {
+  const tags = el.tags || {};
+  const lat = el.lat ?? el.center?.lat;
+  const lng = el.lon ?? el.center?.lon;
+  if (lat == null || lng == null || !tags.name) return null;
+
+  const osmId = `${el.type}/${el.id}`;
+  const address = [
+    tags["addr:housenumber"],
+    tags["addr:street"],
+    tags["addr:suburb"],
+    tags["addr:city"],
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const foods = tags.cuisine
+    ? tags.cuisine
+        .split(";")
+        .map((s) => s.trim().replace(/_/g, " "))
+        .filter(Boolean)
+    : [];
+
+  return {
+    updateOne: {
+      filter: { osmId },
+      update: {
+        $setOnInsert: {
+          name: tags.name,
+          country: area.country,
+          city: tags["addr:city"] || area.city,
+          address,
+          description: "",
+          category: mapCategory(tags),
+          lat,
+          lng,
+          location: { type: "Point", coordinates: [lng, lat] },
+          source: "openstreetmap",
+          osmId,
+          foods,
+          menu: [],
+          images: [],
+          phone: tags.phone || tags["contact:phone"] || "",
+          website: tags.website || tags["contact:website"] || "",
+          openingHours: tags.opening_hours || "",
+          priceRange: 2,
+          rating: 0,
+          listing: true,
+        },
+      },
+      upsert: true,
+    },
+  };
+}
+
+// City and country name for a point (one lookup per tile)
+async function areaInfo(lat, lon) {
+  try {
+    const j = await nominatimQueue(() =>
+      httpJson(
+        `${NOMINATIM}/reverse?format=jsonv2&zoom=10&accept-language=en&lat=${lat}&lon=${lon}`,
+        { headers: { "User-Agent": USER_AGENT } },
+        20000
+      )
+    );
+    const a = j.address || {};
+    return {
+      city:
+        a.city ||
+        a.town ||
+        a.village ||
+        a.municipality ||
+        a.county ||
+        a.state_district ||
+        a.state ||
+        "Unknown",
+      country: a.country || "Unknown",
+    };
+  } catch {
+    return { city: "Unknown", country: "Unknown" };
+  }
+}
+
+// ---------------------------------------------------------------
+// Tiles: load one map square from OpenStreetMap, once
+// ---------------------------------------------------------------
+let budgetStart = Date.now();
+let budgetUsed = 0;
+function takeBudget() {
+  const now = Date.now();
+  if (now - budgetStart > 60 * 60 * 1000) {
+    budgetStart = now;
+    budgetUsed = 0;
+  }
+  if (budgetUsed >= MAX_NEW_TILES_PER_HOUR) return false;
+  budgetUsed += 1;
+  return true;
+}
+
+const pendingTiles = new Map(); // tiles currently being loaded
+
+function ensureTile(latIdx, lngIdx) {
+  const key = `tile:${latIdx}:${lngIdx}`;
+  if (pendingTiles.has(key)) return pendingTiles.get(key);
+
+  const promise = (async () => {
+    const cached = await OsmCache.findOne({ key }).lean();
+    if (cached && Date.now() - new Date(cached.fetchedAt).getTime() < TILE_TTL_MS) {
+      return true; // already loaded
+    }
+    if (!takeBudget()) return false;
+
+    const south = (latIdx * TILE_DEG).toFixed(4);
+    const north = ((latIdx + 1) * TILE_DEG).toFixed(4);
+    const west = (lngIdx * TILE_DEG).toFixed(4);
+    const east = ((lngIdx + 1) * TILE_DEG).toFixed(4);
+    const bbox = `${south},${west},${north},${east}`;
+
+    const query = `
+[out:json][timeout:50];
+(
+  nwr["amenity"~"^(restaurant|fast_food|cafe|ice_cream|food_court)$"]["name"](${bbox});
+  nwr["shop"="bakery"]["name"](${bbox});
+);
+out center 5000;
+`;
+
+    const data = await overpass(query);
+    if (data.remark && /error|timed out|out of memory/i.test(data.remark)) {
+      throw new Error(data.remark);
+    }
+    const elements = Array.isArray(data.elements) ? data.elements : [];
+
+    const area = await areaInfo(
+      (Number(south) + Number(north)) / 2,
+      (Number(west) + Number(east)) / 2
+    );
+    const ops = elements.map((el) => toOperation(el, area)).filter(Boolean);
+    if (ops.length > 0) await Food.bulkWrite(ops, { ordered: false });
+
+    await OsmCache.updateOne(
+      { key },
+      { $set: { kind: "tile", data: { count: ops.length }, fetchedAt: new Date() } },
+      { upsert: true }
+    );
+    console.log(`[osm] tile ${key}: ${ops.length} places (${area.city}, ${area.country})`);
+    return true;
+  })()
+    .catch((e) => {
+      console.error(`[osm] tile ${key} failed:`, e.message);
+      return false;
+    })
+    .finally(() => pendingTiles.delete(key));
+
+  pendingTiles.set(key, promise);
+  return promise;
+}
+
+function tilesFor(lat, lng, radiusKm) {
+  const dLat = radiusKm / 111;
+  const dLng = radiusKm / (111 * Math.max(Math.cos((lat * Math.PI) / 180), 0.2));
+  const latMin = Math.floor((lat - dLat) / TILE_DEG);
+  const latMax = Math.floor((lat + dLat) / TILE_DEG);
+  const lngMin = Math.floor((lng - dLng) / TILE_DEG);
+  const lngMax = Math.floor((lng + dLng) / TILE_DEG);
+
+  const tiles = [];
+  for (let a = latMin; a <= latMax; a++) {
+    for (let b = lngMin; b <= lngMax; b++) {
+      const cLat = (a + 0.5) * TILE_DEG;
+      const cLng = (b + 0.5) * TILE_DEG;
+      tiles.push({ latIdx: a, lngIdx: b, d: Math.hypot(cLat - lat, cLng - lng) });
+    }
+  }
+  tiles.sort((x, y) => x.d - y.d); // nearest first
+  return tiles.slice(0, MAX_TILES_PER_REQUEST);
+}
+
+// Make sure the area around a point is loaded. Resolves true when complete,
+// false when something is still missing (timeout, server busy, hourly cap).
+async function ensureCoverage(lat, lng, radiusKm = 3) {
+  const tiles = tilesFor(lat, lng, Math.min(Math.max(radiusKm, 0.5), 8));
+  const work = Promise.all(tiles.map((t) => ensureTile(t.latIdx, t.lngIdx)));
+  const result = await Promise.race([work, sleep(WAIT_MS).then(() => null)]);
+  return result ? result.every(Boolean) : false;
+}
+
+// ---------------------------------------------------------------
+// City / area name -> coordinates (cached, only towns/cities/regions)
+// ---------------------------------------------------------------
+async function geocodeCity(q) {
+  const text = String(q || "").trim();
+  if (text.length < 2 || text.length > 100) return null;
+
+  const key = `geo:${text.toLowerCase()}`;
+  const cached = await OsmCache.findOne({ key }).lean();
+  if (cached) {
+    return cached.data && cached.data.lat != null ? cached.data : null;
+  }
+
+  try {
+    const arr = await nominatimQueue(() =>
+      httpJson(
+        `${NOMINATIM}/search?format=jsonv2&limit=1&accept-language=en&featureType=settlement&q=${encodeURIComponent(
+          text
+        )}`,
+        { headers: { "User-Agent": USER_AGENT } },
+        20000
+      )
+    );
+    const hit = Array.isArray(arr) ? arr[0] : null;
+    const isPlace = hit && (hit.category === "place" || hit.category === "boundary");
+    const data = isPlace
+      ? { lat: Number(hit.lat), lon: Number(hit.lon), name: hit.display_name }
+      : { none: true };
+
+    await OsmCache.updateOne(
+      { key },
+      { $set: { kind: "geo", data, fetchedAt: new Date() } },
+      { upsert: true }
+    );
+    return data.lat != null ? data : null;
+  } catch (e) {
+    console.error("[osm] geocode failed:", e.message);
+    return null; // not cached, can be retried
+  }
+}
+
+module.exports = { ensureCoverage, geocodeCity };
