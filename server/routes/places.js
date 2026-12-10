@@ -45,7 +45,7 @@ router.get("/search", async (req, res) => {
     if (req.query.category) filter.category = req.query.category;
     if (req.query.q) {
       const rx = new RegExp(esc(String(req.query.q)), "i");
-      filter.$or = [{ name: rx }, { foods: rx }, { "menu.name": rx }];
+      filter.$or = [{ name: rx }, { foods: rx }, { city: rx }, { country: rx }, { "menu.name": rx }];
     }
     const data = await Food.find(filter).limit(100);
     res.json({ success: true, data });
