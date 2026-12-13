@@ -390,32 +390,60 @@ async function geocodeCity(q) {
     return cached.data;
   }
 
+  let data = null;
+
+  // ১. প্রথমে OpenStreetMap-এর Photon API দিয়ে খোঁজা (বাংলা ও ইংরেজি উভয় নামে অত্যন্ত কার্যকর)
   try {
-    const res = await httpJson(
-           "https://geocoding-api." + "open-meteo.com" + `/v1/search?name=${encodeURIComponent(
-        text
-      )}&count=1&language=en&format=json`,
-      {},
+    const photonRes = await httpJson(
+      "https://photon." + "komoot.io" + `/api/?q=${encodeURIComponent(text)}&limit=1`,
+      { headers: { "User-Agent": USER_AGENT } },
       10000
     );
-    const hit = Array.isArray(res.results) ? res.results[0] : null;
-    const data = hit
-      ? {
+    const feat = Array.isArray(photonRes.features) ? photonRes.features[0] : null;
+    if (feat && feat.geometry && Array.isArray(feat.geometry.coordinates)) {
+      const [lon, lat] = feat.geometry.coordinates;
+      const props = feat.properties || {};
+      data = {
+        lat: Number(lat),
+        lon: Number(lon),
+        name: `${props.name || text}${props.country ? ", " + props.country : ""}`,
+      };
+    }
+  } catch (e) {
+    console.error("[osm] photon geocode failed:", e.message);
+  }
+
+  // ২. Photon-এ না পেলে Open-Meteo API দিয়ে খোঁজা
+  if (!data) {
+    try {
+      const res = await httpJson(
+        "https://geocoding-api." + "open-meteo.com" + `/v1/search?name=${encodeURIComponent(
+          text
+        )}&count=1&format=json`,
+        {},
+        10000
+      );
+      const hit = Array.isArray(res.results) ? res.results[0] : null;
+      if (hit) {
+        data = {
           lat: Number(hit.latitude),
           lon: Number(hit.longitude),
           name: `${hit.name}${hit.country ? ", " + hit.country : ""}`,
-        }
-      : { none: true };
-
-    await OsmCache.updateOne(
-      { key },
-      { $set: { kind: "geo", data, fetchedAt: new Date() } },
-      { upsert: true }
-    );
-    return data.lat != null ? data : null;
-  } catch (e) {
-    console.error("[osm] geocode failed:", e.message);
-    return null;
+        };
+      }
+    } catch (e) {
+      console.error("[osm] open-meteo geocode failed:", e.message);
+    }
   }
+
+  if (!data) return null;
+
+  await OsmCache.updateOne(
+    { key },
+    { $set: { kind: "geo", data, fetchedAt: new Date() } },
+    { upsert: true }
+  );
+  return data;
 }
+
 module.exports = { ensureCoverage, geocodeCity };
