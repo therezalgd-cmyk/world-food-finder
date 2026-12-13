@@ -108,6 +108,21 @@ function mapCategory(tags) {
   }
 }
 
+// "Local name / English name" so people can read it in either language.
+// In Bangladesh the English name is often in name=* and the Bangla one in name:bn.
+function displayName(tags) {
+  const seen = new Set();
+  const parts = [];
+  for (const n of [tags.name, tags["name:en"], tags["name:bn"]]) {
+    const v = n ? String(n).trim() : "";
+    if (v && !seen.has(v.toLowerCase())) {
+      seen.add(v.toLowerCase());
+      parts.push(v);
+    }
+  }
+  return parts.join(" / ");
+}
+
 function toOperation(el, area) {
   const tags = el.tags || {};
   const lat = el.lat ?? el.center?.lat;
@@ -134,8 +149,8 @@ function toOperation(el, area) {
     updateOne: {
       filter: { osmId },
       update: {
+        $set: { name: displayName(tags) },
         $setOnInsert: {
-          name: tags.name,
           country: area.country,
           city: tags["addr:city"] || area.city,
           address,
@@ -162,32 +177,39 @@ function toOperation(el, area) {
   };
 }
 
-// City and country name for a point (one lookup per tile)
+// City and country names come from the administrative boundaries around a point
+// (OpenStreetMap data, read through Overpass). Nominatim is NOT used for this,
+// because it blocked our shared server address (HTTP 629).
+function areaFromAdmin(areas) {
+  let country = null;
+  let city = null;
+  let cityLevel = -1;
+  for (const a of areas) {
+    const t = a.tags || {};
+    const level = parseInt(t.admin_level, 10);
+    const name = t["name:en"] || t.name;
+    if (!name || Number.isNaN(level)) continue;
+    if (level === 2) country = name;
+    else if (level >= 4 && level <= 8 && level > cityLevel) {
+      city = name; // the most detailed boundary up to level 8
+      cityLevel = level;
+    }
+  }
+  return {
+    city: city || "Unknown",
+    country: country || "Unknown",
+    ok: Boolean(country),
+  };
+}
+
 async function areaInfo(lat, lon) {
   try {
-    const j = await nominatimQueue(() =>
-      httpJson(
-        `${NOMINATIM}/reverse?format=jsonv2&zoom=10&accept-language=en&lat=${lat}&lon=${lon}`,
-        { headers: { "User-Agent": USER_AGENT } },
-        20000
-      )
+    const data = await overpass(
+      `[out:json][timeout:25];is_in(${lat},${lon})->.a;area.a["boundary"="administrative"]["admin_level"];out tags;`
     );
-    const a = j.address || {};
-    return {
-      city:
-        a.city ||
-        a.town ||
-        a.village ||
-        a.municipality ||
-        a.county ||
-        a.state_district ||
-        a.state ||
-        "Unknown",
-      country: a.country || "Unknown",
-      ok: Boolean(a.country),
-    };
+    return areaFromAdmin(Array.isArray(data.elements) ? data.elements : []);
   } catch (e) {
-    console.error("[osm] reverse geocode failed:", e.message);
+    console.error("[osm] area lookup failed:", e.message);
     return { city: "Unknown", country: "Unknown", ok: false };
   }
 }
@@ -259,25 +281,28 @@ function ensureTile(latIdx, lngIdx) {
     const east = ((lngIdx + 1) * TILE_DEG).toFixed(4);
     const bbox = `${south},${west},${north},${east}`;
 
+    const centerLat = ((Number(south) + Number(north)) / 2).toFixed(5);
+    const centerLng = ((Number(west) + Number(east)) / 2).toFixed(5);
+
     const query = `
 [out:json][timeout:50];
 (
   nwr["amenity"~"^(restaurant|fast_food|cafe|ice_cream|food_court)$"]["name"](${bbox});
   nwr["shop"="bakery"]["name"](${bbox});
-);
-out center 5000;
+)->.food;
+.food out center 5000;
+is_in(${centerLat},${centerLng})->.a;
+area.a["boundary"="administrative"]["admin_level"];
+out tags;
 `;
 
     const data = await overpass(query);
     if (data.remark && /error|timed out|out of memory/i.test(data.remark)) {
       throw new Error(data.remark);
     }
-    const elements = Array.isArray(data.elements) ? data.elements : [];
-
-    const area = await areaInfo(
-      (Number(south) + Number(north)) / 2,
-      (Number(west) + Number(east)) / 2
-    );
+    const all = Array.isArray(data.elements) ? data.elements : [];
+    const elements = all.filter((el) => el.type !== "area");
+    const area = areaFromAdmin(all.filter((el) => el.type === "area"));
     const ops = elements.map((el) => toOperation(el, area)).filter(Boolean);
     if (ops.length > 0) await Food.bulkWrite(ops, { ordered: false });
 
