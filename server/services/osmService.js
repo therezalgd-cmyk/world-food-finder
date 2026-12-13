@@ -18,7 +18,7 @@ const USER_AGENT = `WorldFoodFinder/1.0 (${process.env.OSM_CONTACT || "contact n
 
 const TILE_DEG = 0.05; // ~5.5 km square tiles
 const TILE_TTL_MS = 180 * 24 * 60 * 60 * 1000; // reload a tile after ~6 months
-const MAX_TILES_PER_REQUEST = 2; // nearest tiles first; more load as the user moves
+const MAX_TILES_PER_REQUEST = 8; // nearest tiles first; more load as the user moves
 const MAX_NEW_TILES_PER_HOUR = 100; // protects the free public servers
 const WAIT_MS = 25000; // longest a user waits for fresh data
 
@@ -350,7 +350,7 @@ function tilesFor(lat, lng, radiusKm) {
 // Make sure the area around a point is loaded. Resolves true when complete,
 // false when something is still missing (timeout, server busy, hourly cap).
 async function ensureCoverage(lat, lng, radiusKm = 3) {
-  const tiles = tilesFor(lat, lng, Math.min(Math.max(radiusKm, 0.5), 8));
+  const tiles = tilesFor(lat, lng, Math.min(Math.max(radiusKm, 0.5), 100));
   const work = Promise.all(tiles.map((t) => ensureTile(t.latIdx, t.lngIdx)));
   const result = await Promise.race([work, sleep(WAIT_MS).then(() => null)]);
   return result ? result.every(Boolean) : false;
