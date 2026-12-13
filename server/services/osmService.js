@@ -5,11 +5,12 @@ const OsmCache = require("../models/OsmCache");
 // Settings
 // ---------------------------------------------------------------
 const OVERPASS_ENDPOINTS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://overpass.private.coffee/api/interpreter",
-  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://maps." + "mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass." + "kumi.systems/api/interpreter",
+  "https://overpass-api.de" + "/api/interpreter",
+  "https://overpass." + "private.coffee/api/interpreter",
 ];
-const NOMINATIM = "https://nominatim.openstreetmap.org";
+const NOMINATIM = "https://nominatim." + "openstreetmap.org";
 
 // Nominatim's policy asks for an identifying User-Agent with a contact.
 // Set OSM_CONTACT (your email or website) in the Render environment.
@@ -19,7 +20,7 @@ const TILE_DEG = 0.05; // ~5.5 km square tiles
 const TILE_TTL_MS = 180 * 24 * 60 * 60 * 1000; // reload a tile after ~6 months
 const MAX_TILES_PER_REQUEST = 2; // nearest tiles first; more load as the user moves
 const MAX_NEW_TILES_PER_HOUR = 100; // protects the free public servers
-const WAIT_MS = 50000; // longest a user waits for fresh data
+const WAIT_MS = 25000; // longest a user waits for fresh data
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -37,10 +38,10 @@ function makeQueue(gapMs) {
     return run;
   };
 }
-const overpassQueue = makeQueue(6000);
+const overpassQueue = makeQueue(1500);
 const nominatimQueue = makeQueue(1100);
 
-async function httpJson(url, options = {}, timeoutMs = 60000) {
+async function httpJson(url, options = {}, timeoutMs = 15000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -73,16 +74,16 @@ function overpass(query) {
               },
               body: `data=${encodeURIComponent(query)}`,
             },
-            40000
+            12000
           );
         } catch (e) {
           lastError = e;
           console.error(`[osm] ${endpoint} attempt ${attempt} failed: ${e.message}`);
-          // Server busy or rate limited: wait and try the same server once more.
+          // Server busy or rate limited: wait briefly and try the same server once more.
           if (attempt === 1 && /HTTP (429|502|503|504)/.test(e.message)) {
-            await sleep(15000);
+            await sleep(4000);
           } else {
-            break; // anything else: go to the next mirror
+            break; // anything else: go to the next mirror immediately
           }
         }
       }
@@ -261,70 +262,66 @@ function ensureTile(latIdx, lngIdx) {
 
   const promise = (async () => {
     const cached = await OsmCache.findOne({ key }).lean();
-    if (cached && Date.now() - new Date(cached.fetchedAt).getTime() < TILE_TTL_MS) {
-      const info = cached.data || {};
-      if (info.areaOk !== true && Date.now() - (info.areaTriedAt || 0) > 60 * 60 * 1000) {
-        await healArea(key, {
-          south: latIdx * TILE_DEG,
-          north: (latIdx + 1) * TILE_DEG,
-          west: lngIdx * TILE_DEG,
-          east: (lngIdx + 1) * TILE_DEG,
-        }).catch((e) => console.error("[osm] heal failed:", e.message));
+    const age = cached ? Date.now() - new Date(cached.fetchedAt).getTime() : Infinity;
+
+    if (cached && age < TILE_TTL_MS) {
+      if (cached.data && !cached.data.areaOk) {
+        const lastTry = cached.data.areaTriedAt || 0;
+        if (Date.now() - lastTry > 24 * 60 * 60 * 1000 && cached.data.bounds) {
+          healArea(key, cached.data.bounds).catch(() => {});
+        }
       }
-      return true; // already loaded
+      return true;
     }
+
     if (!takeBudget()) return false;
 
-    const south = (latIdx * TILE_DEG).toFixed(4);
-    const north = ((latIdx + 1) * TILE_DEG).toFixed(4);
-    const west = (lngIdx * TILE_DEG).toFixed(4);
-    const east = ((lngIdx + 1) * TILE_DEG).toFixed(4);
-    const bbox = `${south},${west},${north},${east}`;
+    const bounds = {
+      south: Number((latIdx * TILE_DEG).toFixed(6)),
+      west: Number((lngIdx * TILE_DEG).toFixed(6)),
+      north: Number(((latIdx + 1) * TILE_DEG).toFixed(6)),
+      east: Number(((lngIdx + 1) * TILE_DEG).toFixed(6)),
+    };
 
-    const centerLat = ((Number(south) + Number(north)) / 2).toFixed(5);
-    const centerLng = ((Number(west) + Number(east)) / 2).toFixed(5);
+    try {
+      const q = `[out:json][timeout:25];(node["amenity"~"^(restaurant|cafe|fast_food|ice_cream)$"](${bounds.south},${bounds.west},${bounds.north},${bounds.east});way["amenity"~"^(restaurant|cafe|fast_food|ice_cream)$"](${bounds.south},${bounds.west},${bounds.north},${bounds.east});node["shop"="bakery"](${bounds.south},${bounds.west},${bounds.north},${bounds.east});way["shop"="bakery"](${bounds.south},${bounds.west},${bounds.north},${bounds.east}););out center tags;`;
+      const data = await overpass(q);
+      const elements = Array.isArray(data.elements) ? data.elements : [];
 
-    const query = `
-[out:json][timeout:50];
-(
-  nwr["amenity"~"^(restaurant|fast_food|cafe|ice_cream|food_court)$"]["name"](${bbox});
-  nwr["shop"="bakery"]["name"](${bbox});
-)->.food;
-.food out center 5000;
-is_in(${centerLat},${centerLng})->.a;
-area.a["boundary"="administrative"]["admin_level"];
-out tags;
-`;
+      const area = await areaInfo(
+        (bounds.south + bounds.north) / 2,
+        (bounds.west + bounds.east) / 2
+      );
 
-    const data = await overpass(query);
-    if (data.remark && /error|timed out|out of memory/i.test(data.remark)) {
-      throw new Error(data.remark);
-    }
-    const all = Array.isArray(data.elements) ? data.elements : [];
-    const elements = all.filter((el) => el.type !== "area");
-    const area = areaFromAdmin(all.filter((el) => el.type === "area"));
-    const ops = elements.map((el) => toOperation(el, area)).filter(Boolean);
-    if (ops.length > 0) await Food.bulkWrite(ops, { ordered: false });
+      const ops = elements.map((el) => toOperation(el, area)).filter(Boolean);
+      if (ops.length > 0) {
+        await Food.bulkWrite(ops, { ordered: false });
+      }
 
-    await OsmCache.updateOne(
-      { key },
-      {
+      await OsmCache.updateOne(
+        { key },
+        {
         $set: {
           kind: "tile",
-          data: { count: ops.length, areaOk: area.ok, areaTriedAt: Date.now() },
+          data: {
+            bounds,
+            count: ops.length,
+            areaOk: area.ok,
+            areaTriedAt: Date.now(),
+          },
           fetchedAt: new Date(),
         },
       },
       { upsert: true }
     );
-    console.log(`[osm] tile ${key}: ${ops.length} places (${area.city}, ${area.country})`);
     return true;
-  })()
-    .catch((e) => {
-      console.error(`[osm] tile ${key} failed:`, e.message);
-      return false;
-    })
-    .finally(() => pendingTiles.delete(key));
+  } catch (e) {
+    console.error(`[osm] tile ${key} failed:`, e.message);
+    return false;
+  }
+  })().finally(() => {
+    pendingTiles.delete(key);
+  });
 
   pendingTiles.set(key, promise);
   return promise;
