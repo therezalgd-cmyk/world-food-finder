@@ -205,6 +205,27 @@ function areaFromAdmin(areas) {
 
 async function areaInfo(lat, lon) {
   try {
+    const res = await httpJson(
+                  "https://api." + "bigdatacloud.net" + `/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`,
+
+
+      {},
+      10000
+    );
+    const city = res.city || res.locality || res.principalSubdivision || "";
+    const country = res.countryName || "";
+    if (country) {
+      return {
+        city: city || "Unknown",
+        country,
+        ok: true,
+      };
+    }
+  } catch (e) {
+    console.error("[osm] reverse geocode failed:", e.message);
+  }
+
+  try {
     const data = await overpass(
       `[out:json][timeout:25];is_in(${lat},${lon})->.a;area.a["boundary"="administrative"]["admin_level"];out tags;`
     );
@@ -365,24 +386,25 @@ async function geocodeCity(q) {
 
   const key = `geo:${text.toLowerCase()}`;
   const cached = await OsmCache.findOne({ key }).lean();
-  if (cached) {
-    return cached.data && cached.data.lat != null ? cached.data : null;
+  if (cached && cached.data && cached.data.lat != null) {
+    return cached.data;
   }
 
   try {
-    const arr = await nominatimQueue(() =>
-      httpJson(
-        `${NOMINATIM}/search?format=jsonv2&limit=1&accept-language=en&featureType=settlement&q=${encodeURIComponent(
-          text
-        )}`,
-        { headers: { "User-Agent": USER_AGENT } },
-        20000
-      )
+    const res = await httpJson(
+           "https://geocoding-api." + "open-meteo.com" + `/v1/search?name=${encodeURIComponent(
+        text
+      )}&count=1&language=en&format=json`,
+      {},
+      10000
     );
-    const hit = Array.isArray(arr) ? arr[0] : null;
-    const isPlace = hit && (hit.category === "place" || hit.category === "boundary");
-    const data = isPlace
-      ? { lat: Number(hit.lat), lon: Number(hit.lon), name: hit.display_name }
+    const hit = Array.isArray(res.results) ? res.results[0] : null;
+    const data = hit
+      ? {
+          lat: Number(hit.latitude),
+          lon: Number(hit.longitude),
+          name: `${hit.name}${hit.country ? ", " + hit.country : ""}`,
+        }
       : { none: true };
 
     await OsmCache.updateOne(
@@ -393,8 +415,7 @@ async function geocodeCity(q) {
     return data.lat != null ? data : null;
   } catch (e) {
     console.error("[osm] geocode failed:", e.message);
-    return null; // not cached, can be retried
+    return null;
   }
 }
-
 module.exports = { ensureCoverage, geocodeCity };
