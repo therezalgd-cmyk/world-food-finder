@@ -1,78 +1,85 @@
 require("dotenv").config();
+const fs = require("fs");
+const path = require("path");
 const mongoose = require("mongoose");
 const Food = require("./models/Food");
+const locations = require("./locations.json");
 
-// OpenStreetMap-এর ফ্রি Overpass API (কোনো API key লাগে না)
 const OVERPASS_ENDPOINTS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass-api." + "de/api/interpreter",
+  "https://overpass." + "kumi.systems/api/interpreter",
+  "https://overpass." + "private.coffee/api/interpreter",
 ];
 
-// এখানে আরও শহর যোগ করতে পারবেন
-const locations = [
-  { city: "Dhaka", country: "Bangladesh", lat: 23.8103, lon: 90.4125 },
-  { city: "Chittagong", country: "Bangladesh", lat: 22.3569, lon: 91.7832 },
-  { city: "Sylhet", country: "Bangladesh", lat: 24.8949, lon: 91.8687 },
-];
-
-const RADIUS = 4000; // মিটার (৪ কি.মি.)
-
+const PROGRESS_FILE = path.join(__dirname, "osm_progress.json");
+const DEFAULT_RADIUS = 15000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function buildQuery(lat, lon, radius) {
-  return `
-[out:json][timeout:60];
-(
-  nwr["amenity"~"^(restaurant|fast_food|cafe|ice_cream|food_court)$"]["name"](around:${radius},${lat},${lon});
-  nwr["shop"="bakery"]["name"](around:${radius},${lat},${lon});
-);
-out center 1500;
-`;
+function loadCompleted() {
+  try {
+    if (fs.existsSync(PROGRESS_FILE)) {
+      return new Set(JSON.parse(fs.readFileSync(PROGRESS_FILE, "utf8")));
+    }
+  } catch (e) {
+    console.warn("Could not read progress file, starting fresh.");
+  }
+  return new Set();
+}
+
+function saveCompleted(completedSet) {
+  fs.writeFileSync(PROGRESS_FILE, JSON.stringify([...completedSet], null, 2));
+}
+
+function buildQuery(loc) {
+  const filter = `
+    nw["amenity"~"^(restaurant|fast_food|cafe|ice_cream|food_court)$"](AREA);
+    nw["shop"~"^(bakery|confectionery|tea)$"](AREA);
+  `;
+
+  if (loc.bbox) {
+    const q = filter.replace(/\(AREA\)/g, `(${loc.bbox})`);
+    return `[out:json][timeout:90];(${q});out center 10000;`;
+  }
+  const radius = loc.radius || DEFAULT_RADIUS;
+  const q = filter.replace(/\(AREA\)/g, `(around:${radius},${loc.lat},${loc.lon})`);
+  return `[out:json][timeout:60];(${q});out center 5000;`;
 }
 
 async function fetchOverpass(query) {
   let lastError;
   for (const endpoint of OVERPASS_ENDPOINTS) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "WorldFoodFinder/1.0 (data import script)",
-          },
-          body: `data=${encodeURIComponent(query)}`,
-        });
-        const text = await res.text();
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        try {
-          return JSON.parse(text);
-        } catch {
-          throw new Error(
-            `Non-JSON reply: ${text.slice(0, 200).replace(/\s+/g, " ")}`
-          );
-        }
-      } catch (e) {
-        lastError = e;
-        console.log(`  ${endpoint} (attempt ${attempt}) failed: ${e.message}`);
-        await sleep(15000);
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": "WorldFoodFinder/1.0 (data import script)",
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: AbortSignal.timeout(95000),
+      });
+      const text = await res.text();
+      if (!res.ok || text.trim().startsWith("<")) {
+        throw new Error(`HTTP ${res.status} (Server Busy)`);
       }
+      return JSON.parse(text);
+    } catch (e) {
+      lastError = e;
+      console.log(`  ${endpoint} failed: ${e.message} -> switching server...`);
+      await sleep(6000);
     }
   }
   throw lastError;
 }
 
 function mapCategory(tags) {
-  if (tags.shop === "bakery") return "Bakery";
+  if (tags.shop === "bakery" || tags.shop === "confectionery") return "Bakery";
+  if (tags.shop === "tea") return "Cafe";
   switch (tags.amenity) {
-    case "cafe":
-      return "Cafe";
-    case "fast_food":
-      return "Fast Food";
-    case "ice_cream":
-      return "Ice Cream";
-    default:
-      return "Restaurant";
+    case "cafe": return "Cafe";
+    case "fast_food": return "Fast Food";
+    case "ice_cream": return "Ice Cream";
+    default: return "Restaurant";
   }
 }
 
@@ -80,22 +87,24 @@ function toOperation(el, loc) {
   const tags = el.tags || {};
   const lat = el.lat ?? el.center?.lat;
   const lng = el.lon ?? el.center?.lon;
-  if (lat == null || lng == null || !tags.name) return null;
+  const placeName = tags.name || tags["name:en"] || tags["name:bn"];
+  if (lat == null || lng == null || !placeName) return null;
 
   const osmId = `${el.type}/${el.id}`;
   const address = [
     tags["addr:housenumber"],
     tags["addr:street"],
+    tags["addr:village"],
+    tags["addr:union"],
     tags["addr:suburb"],
+    tags["addr:town"],
     tags["addr:city"],
   ]
     .filter(Boolean)
     .join(", ");
+
   const foods = tags.cuisine
-    ? tags.cuisine
-        .split(";")
-        .map((s) => s.trim().replace(/_/g, " "))
-        .filter(Boolean)
+    ? tags.cuisine.split(";").map((s) => s.trim().replace(/_/g, " ")).filter(Boolean)
     : [];
 
   return {
@@ -103,9 +112,9 @@ function toOperation(el, loc) {
       filter: { osmId },
       update: {
         $setOnInsert: {
-          name: tags.name,
+          name: placeName,
           country: loc.country,
-          city: loc.city,
+          city: tags["addr:city"] || tags["addr:town"] || tags["addr:subdistrict"] || loc.city,
           address,
           description: "",
           category: mapCategory(tags),
@@ -131,34 +140,40 @@ function toOperation(el, loc) {
 }
 
 (async () => {
+  const completed = loadCompleted();
   try {
     await mongoose.connect(process.env.MONGO_URI);
     console.log("Connected to MongoDB:", mongoose.connection.name);
-    await Food.init(); // 2dsphere index তৈরি নিশ্চিত করে
+    await Food.init();
 
     for (const loc of locations) {
-      console.log(`\n--- ${loc.city} ---`);
+      if (completed.has(loc.label)) {
+        console.log(`\n[SKIP] ${loc.label} (আগেই সম্পন্ন হয়েছে)`);
+        continue;
+      }
+      console.log(`\n--- ${loc.label} ---`);
       try {
-        const data = await fetchOverpass(buildQuery(loc.lat, loc.lon, RADIUS));
+        const data = await fetchOverpass(buildQuery(loc));
         const elements = data.elements || [];
-        console.log(`Found ${elements.length} places in ${loc.city}`);
+        console.log(`Found ${elements.length} places in ${loc.label}`);
 
         const ops = elements.map((el) => toOperation(el, loc)).filter(Boolean);
         if (ops.length > 0) {
           const r = await Food.bulkWrite(ops, { ordered: false });
-          console.log(`Inserted ${r.upsertedCount} new places from ${loc.city}`);
+          console.log(`Inserted ${r.upsertedCount} new places from ${loc.label}`);
         }
+        completed.add(loc.label);
+        saveCompleted(completed);
       } catch (cityError) {
-        console.error(`Error for ${loc.city}:`, cityError.message);
+        console.error(`Error for ${loc.label}:`, cityError.message);
       }
-
-      // Overpass সার্ভারের ওপর চাপ কমাতে অপেক্ষা
-      await sleep(20000);
+      await sleep(8000);
     }
+    console.log("\nসব এলাকার কাজ শেষ হয়েছে!");
   } catch (err) {
     console.error("Main Error:", err.message);
   } finally {
     await mongoose.disconnect();
-    console.log("\nDisconnected from MongoDB.");
+    console.log("Disconnected from MongoDB.");
   }
 })();
