@@ -15,8 +15,6 @@ router.get("/nearby", async (req, res) => {
     }
     
     const radiusKm = Math.min(Math.max(parseFloat(req.query.radius) || 100, 0.5), 100);
-    const osmFetchRadius = Math.min(radiusKm, 45);
-    const complete = await ensureCoverage(lat, lng, osmFetchRadius);
 
     const filter = {
       listing: true,
@@ -30,7 +28,6 @@ router.get("/nearby", async (req, res) => {
     if (req.query.category) filter.category = req.query.category;
     if (req.query.q) {
       const rx = new RegExp(esc(String(req.query.q)), "i");
-      // ইউনিয়ন ও বাজারের ঠিকানা (address) সার্চে যুক্ত করা হলো
       filter.$or = [
         { name: rx },
         { foods: rx },
@@ -41,7 +38,17 @@ router.get("/nearby", async (req, res) => {
       ];
     }
 
-    const data = await Food.find(filter).limit(100);
+    // ১. সরাসরি MongoDB থেকে ১ সেকেন্ডের কমে ডেটা নিয়ে আসবে
+    let data = await Food.find(filter).limit(100);
+    let complete = true;
+
+    // ২. শুধুমাত্র যদি ওই এলাকায় কোনো দোকান না পাওয়া যায়, তবেই লাইভ Overpass থেকে খুঁজবে
+    if (data.length === 0 && !req.query.q) {
+      const osmFetchRadius = Math.min(radiusKm, 25);
+      complete = await ensureCoverage(lat, lng, osmFetchRadius);
+      data = await Food.find(filter).limit(100);
+    }
+
     res.json({ success: true, data, complete });
   } catch (e) {
     res.status(500).json({ success: false, message: e.message });
@@ -59,7 +66,6 @@ router.get("/search", async (req, res) => {
     const q = req.query.q ? String(req.query.q).trim() : "";
     if (q) {
       const rx = new RegExp(esc(q), "i");
-      // ইউনিয়ন ও বাজারের ঠিকানা (address) সার্চে যুক্ত করা হলো
       filter.$or = [
         { name: rx },
         { foods: rx },
@@ -74,24 +80,27 @@ router.get("/search", async (req, res) => {
     let complete = true;
 
     const wantsGeo = req.query.geo === "1" || req.query.geo === "true";
-    // ইউনিয়ন বা বাজারের নাম লিখে সার্চ করলে সরাসরি জিওকোডিং করে ওই এলাকায় নিয়ে যাবে
     if (q && wantsGeo && !req.query.country && !req.query.city && data.length < 15) {
       const hit = await geocodeCity(q);
       if (hit) {
-        complete = await ensureCoverage(hit.lat, hit.lon, 15);
-
         const nearFilter = {
           listing: true,
           location: {
             $nearSphere: {
               $geometry: { type: "Point", coordinates: [hit.lon, hit.lat] },
-              $maxDistance: 15000, // ইউনিয়ন বাজারের ১৫ কি.মি. আশপাশের দোকান দেখাবে
+              $maxDistance: 15000,
             },
           },
         };
         if (req.query.category) nearFilter.category = req.query.category;
 
-        const near = await Food.find(nearFilter).limit(100);
+        let near = await Food.find(nearFilter).limit(100);
+        // ডেটাবেসে ওই ইউনিয়নে দোকান না থাকলে তবেই লাইভ সার্চ করবে
+        if (near.length === 0) {
+          complete = await ensureCoverage(hit.lat, hit.lon, 15);
+          near = await Food.find(nearFilter).limit(100);
+        }
+
         const seen = new Set(near.map((d) => String(d._id)));
         data = [...near, ...data.filter((d) => !seen.has(String(d._id)))].slice(0, 100);
       }
